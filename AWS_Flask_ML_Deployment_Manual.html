@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AWS EC2 Flask + ML Deployment Manual</title>
+<style>
+body{font-family:Arial,Helvetica,sans-serif;line-height:1.65;margin:0;background:#f4f6f8;color:#202124}
+header{background:#172033;color:#fff;padding:42px 8%}
+header h1{margin:0 0 8px;font-size:32px}
+.container{max-width:1050px;margin:auto;padding:30px 20px}
+.card{background:#fff;border-radius:10px;padding:24px;margin:20px 0;box-shadow:0 2px 10px #00000012}
+h2{color:#173b66;border-bottom:2px solid #e5e7eb;padding-bottom:8px}
+h3{color:#315d87}
+code{background:#eef2f7;padding:2px 5px;border-radius:4px}
+pre{background:#111827;color:#e5e7eb;padding:16px;border-radius:8px;overflow:auto}
+.note{border-left:5px solid #3b82f6;background:#eff6ff;padding:12px 16px}
+.warn{border-left:5px solid #f59e0b;background:#fffbeb;padding:12px 16px}
+.success{border-left:5px solid #16a34a;background:#f0fdf4;padding:12px 16px}
+table{width:100%;border-collapse:collapse;margin:15px 0}
+th,td{border:1px solid #d1d5db;padding:10px;text-align:left}
+th{background:#eef2f7}
+.arch{font-family:monospace;background:#f8fafc;padding:18px;border-radius:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<header>
+<h1>AWS EC2 Flask + Machine Learning Deployment Manual</h1>
+<p>Complete step-by-step guide: EC2 → Ubuntu → Python → Flask → Gunicorn → systemd → Nginx → Internet</p>
+</header>
+
+<div class="container">
+
+<div class="card">
+<h2>1. What We Are Building</h2>
+<div class="arch">Browser
+   ↓
+AWS Elastic IP / Domain
+   ↓
+Security Group :80
+   ↓
+Nginx
+   ↓
+Gunicorn
+   ↓
+Flask Application
+   ↓
+ML Model (.pkl)
+
+systemd → keeps Gunicorn running</div>
+
+<p><b>Main idea:</b> Flask contains your application logic. Gunicorn is the production WSGI application server that runs Flask. Nginx is the public-facing web server/reverse proxy. systemd manages the Gunicorn service.</p>
+</div>
+
+<div class="card">
+<h2>2. Recommended EC2 Options</h2>
+<table>
+<tr><th>Option</th><th>Recommended choice</th><th>Why</th></tr>
+<tr><td>AMI</td><td>Ubuntu Server 24.04 LTS</td><td>Stable Linux environment and broad Python tooling.</td></tr>
+<tr><td>Architecture</td><td>64-bit x86</td><td>Good compatibility with common Python/ML wheels.</td></tr>
+<tr><td>Instance</td><td>t3.small</td><td>2 vCPU and 2 GiB RAM; a reasonable starting point for a small Flask ML app.</td></tr>
+<tr><td>Storage</td><td>30 GiB gp3</td><td>Provides room for OS, virtual environment, packages, model and logs.</td></tr>
+<tr><td>Security Group</td><td>SSH 22 + HTTP 80</td><td>SSH for administration; HTTP for Nginx.</td></tr>
+<tr><td>Elastic IP</td><td>Recommended</td><td>Gives a stable public address.</td></tr>
+</table>
+<div class="warn"><b>ML note:</b> More Gunicorn workers can consume more RAM because each worker may load its own copy of the ML model. Start with 2 workers and monitor memory.</div>
+</div>
+
+<div class="card">
+<h2>3. Launch and Connect to EC2</h2>
+<h3>Step 1: Launch the instance</h3>
+<p>In AWS Console: EC2 → Launch instance. Select Ubuntu 24.04 LTS, t3.small, 30 GiB gp3, and create/select an SSH key pair.</p>
+
+<h3>Step 2: Security Group</h3>
+<table>
+<tr><th>Type</th><th>Port</th><th>Source</th><th>Purpose</th></tr>
+<tr><td>SSH</td><td>22</td><td>My IP</td><td>Secure administration</td></tr>
+<tr><td>HTTP</td><td>80</td><td>0.0.0.0/0</td><td>Public web traffic</td></tr>
+</table>
+
+<h3>Step 3: SSH into the server</h3>
+<pre>ssh -i "your-key.pem" ubuntu@YOUR_ELASTIC_IP</pre>
+<p><b>Why?</b> SSH gives you a secure terminal session on the EC2 Linux machine.</p>
+</div>
+
+<div class="card">
+<h2>4. Update Ubuntu</h2>
+<pre>sudo apt update
+sudo apt upgrade -y</pre>
+<p><b>Why?</b></p>
+<ul>
+<li><code>apt update</code> refreshes the package index.</li>
+<li><code>apt upgrade -y</code> installs available package updates.</li>
+<li><code>sudo</code> runs administrative operations.</li>
+</ul>
+<p>Check the environment:</p>
+<pre>python3 --version
+df -h
+free -h</pre>
+<p><b>Why?</b> These commands confirm Python, available disk space and RAM before installing dependencies.</p>
+</div>
+
+<div class="card">
+<h2>5. Install Python, Virtual Environment and Nginx</h2>
+<pre>sudo apt install -y python3-pip python3-venv nginx</pre>
+<p><b>Why?</b></p>
+<ul>
+<li><code>python3-pip</code>: installs Python packages.</li>
+<li><code>python3-venv</code>: creates isolated Python environments.</li>
+<li><code>nginx</code>: public web server/reverse proxy.</li>
+</ul>
+<pre>python3 --version
+pip3 --version
+nginx -v</pre>
+</div>
+
+<div class="card">
+<h2>6. Upload the Flask Project</h2>
+<p>Using WinSCP, connect with SFTP using the EC2 public/Elastic IP, username <code>ubuntu</code>, port 22 and your private key.</p>
+<p>Upload to:</p>
+<pre>/home/ubuntu/phish_project</pre>
+<p>Typical structure:</p>
+<pre>phish_project/
+├── app.py
+├── model.pkl
+├── requirements.txt
+├── templates/
+├── static/
+└── ...</pre>
+<p><b>Why?</b> The server needs your Flask source code, trained model and application assets.</p>
+</div>
+
+<div class="card">
+<h2>7. Enter the Project Directory</h2>
+<pre>cd ~/phish_project
+ls</pre>
+<p><b>Why?</b> <code>cd</code> moves into the application directory. <code>ls</code> verifies that your uploaded files are present.</p>
+</div>
+
+<div class="card">
+<h2>8. Create and Activate a Virtual Environment</h2>
+<pre>python3 -m venv venv
+source venv/bin/activate</pre>
+<p><b>Why?</b> A virtual environment isolates your project's packages from the operating system and other projects.</p>
+<p>You should see <code>(venv)</code> in the terminal prompt.</p>
+</div>
+
+<div class="card">
+<h2>9. Install Project Dependencies</h2>
+<pre>python -m pip install --upgrade pip
+pip install --no-cache-dir -r requirements.txt</pre>
+<p><b>Why?</b> The first command updates pip. The second installs exactly the packages specified by your project.</p>
+<p><code>--no-cache-dir</code> prevents pip from retaining downloaded package caches, which helps on smaller EC2 disks.</p>
+<div class="warn"><b>Disk error:</b> If you see <code>Disk quota exceeded</code>, check <code>df -h</code> before repeatedly running pip. Clear pip cache with <code>pip cache purge</code> if appropriate.</div>
+</div>
+
+<div class="card">
+<h2>10. Test Flask Before Production Configuration</h2>
+<pre>python app.py</pre>
+<p><b>Why?</b> Always prove that the application itself works before adding Gunicorn and Nginx. This separates application errors from deployment errors.</p>
+<p>For temporary external testing, the Flask development server can listen on:</p>
+<pre>app.run(host="0.0.0.0", port=5000)</pre>
+<p>Then test <code>http://YOUR_ELASTIC_IP:5000</code> only if port 5000 is temporarily allowed in the Security Group.</p>
+<p>Stop it with <code>CTRL+C</code> after testing.</p>
+</div>
+
+<div class="card">
+<h2>11. Why Gunicorn?</h2>
+<p>Flask's built-in server is intended mainly for development. Gunicorn is a production-oriented WSGI application server for Python web applications.</p>
+<div class="arch">Nginx
+  ↓
+Gunicorn
+  ↓
+WSGI
+  ↓
+Flask</div>
+<p>Gunicorn provides worker processes, request handling and application-server functionality. It is commonly placed behind Nginx.</p>
+<p>For this project we use:</p>
+<pre>pip install gunicorn</pre>
+<p>Then test:</p>
+<pre>gunicorn --bind 127.0.0.1:5000 app:app</pre>
+<p><b>Meaning of <code>app:app</code>:</b> the first <code>app</code> is the Python module <code>app.py</code>; the second is the Flask object <code>app = Flask(__name__)</code>.</p>
+<p>Stop with <code>CTRL+C</code> after confirming it works.</p>
+</div>
+
+<div class="card">
+<h2>12. Create a systemd Service</h2>
+<pre>sudo nano /etc/systemd/system/phish_project.service</pre>
+<p>Paste:</p>
+<pre>[Unit]
+Description=Phishing Detection Flask Application
+After=network.target
+
+[Service]
+User=ubuntu
+Group=www-data
+WorkingDirectory=/home/ubuntu/phish_project
+Environment="PATH=/home/ubuntu/phish_project/venv/bin"
+ExecStart=/home/ubuntu/phish_project/venv/bin/gunicorn --workers 2 --bind unix:/home/ubuntu/phish_project/phish_project.sock app:app
+Restart=always
+
+[Install]
+WantedBy=multi-user.target</pre>
+<p><b>Why?</b> systemd turns Gunicorn into a managed Linux service. It can start it at boot and restart it if the service stops.</p>
+<div class="warn"><b>Important:</b> A normal systemd service must have only one <code>ExecStart=</code>. Multiple ExecStart entries cause the error: “Service has more than one ExecStart= setting.”</div>
+</div>
+
+<div class="card">
+<h2>13. Start and Enable Gunicorn</h2>
+<pre>sudo systemctl daemon-reload
+sudo systemctl start phish_project
+sudo systemctl enable phish_project
+sudo systemctl status phish_project --no-pager</pre>
+<p><b>Why?</b></p>
+<ul>
+<li><code>daemon-reload</code>: tells systemd to reread service definitions.</li>
+<li><code>start</code>: starts the application now.</li>
+<li><code>enable</code>: starts it automatically after server boot.</li>
+<li><code>status</code>: verifies whether it is running.</li>
+</ul>
+<p>Expected:</p>
+<pre>Active: active (running)</pre>
+</div>
+
+<div class="card">
+<h2>14. Understand the Unix Socket</h2>
+<p>Our Gunicorn service uses:</p>
+<pre>--bind unix:/home/ubuntu/phish_project/phish_project.sock</pre>
+<p><b>Why?</b> Nginx and Gunicorn are on the same server, so they can communicate through a local Unix socket instead of exposing Gunicorn on a public TCP port.</p>
+<p>Check it:</p>
+<pre>ls -l /home/ubuntu/phish_project/phish_project.sock</pre>
+<p>Directly test Flask through Gunicorn:</p>
+<pre>curl --unix-socket /home/ubuntu/phish_project/phish_project.sock http://localhost/</pre>
+<p>If you receive HTML or a redirect such as <code>/login</code>, Flask + Gunicorn + the socket are working.</p>
+</div>
+
+<div class="card">
+<h2>15. Directory Permissions</h2>
+<pre>sudo chmod 755 /home/ubuntu
+sudo chmod 755 /home/ubuntu/phish_project</pre>
+<p><b>Why?</b> Nginx must be able to traverse the parent directories to reach the Gunicorn socket. The socket itself can have appropriate group/permission settings.</p>
+<p>A common Nginx error is:</p>
+<pre>connect() to unix:... failed (13: Permission denied)</pre>
+<p>That indicates Nginx can see the configured socket path but lacks permission to access it.</p>
+</div>
+
+<div class="card">
+<h2>16. Configure Nginx</h2>
+<pre>sudo nano /etc/nginx/sites-available/phish_project</pre>
+<p>Paste:</p>
+<pre>server {
+    listen 80;
+    server_name _;
+
+    location / {
+        include proxy_params;
+        proxy_pass http://unix:/home/ubuntu/phish_project/phish_project.sock;
+    }
+}</pre>
+<p><b>Why?</b> Nginx listens on public HTTP port 80 and forwards requests to Gunicorn through the Unix socket.</p>
+</div>
+
+<div class="card">
+<h2>17. Enable the Nginx Site</h2>
+<pre>sudo ln -s /etc/nginx/sites-available/phish_project /etc/nginx/sites-enabled/phish_project
+sudo rm -f /etc/nginx/sites-enabled/default</pre>
+<p><b>Why?</b> Ubuntu's Nginx layout separates available configurations from enabled configurations. The symbolic link activates your site. Removing the default prevents the default Nginx page from taking precedence.</p>
+</div>
+
+<div class="card">
+<h2>18. Test and Restart Nginx</h2>
+<pre>sudo nginx -t
+sudo systemctl restart nginx
+sudo systemctl enable nginx
+sudo systemctl status nginx --no-pager</pre>
+<p><b>Why?</b> Always run <code>nginx -t</code> before restarting. It catches configuration syntax errors. <code>enable</code> makes Nginx start automatically after reboot.</p>
+<p>Expected:</p>
+<pre>syntax is ok
+test is successful
+Active: active (running)</pre>
+</div>
+
+<div class="card">
+<h2>19. Final AWS Security Group</h2>
+<table>
+<tr><th>Rule</th><th>Port</th><th>Source</th></tr>
+<tr><td>SSH</td><td>22</td><td>My IP</td></tr>
+<tr><td>HTTP</td><td>80</td><td>0.0.0.0/0</td></tr>
+</table>
+<p>Remove temporary public port 5000 after testing. Gunicorn is accessed internally by Nginx.</p>
+</div>
+
+<div class="card">
+<h2>20. Open the Application</h2>
+<pre>http://YOUR_ELASTIC_IP</pre>
+<p>For the successful deployment used while creating this manual:</p>
+<pre>http://13.203.197.119</pre>
+<p>The request flow is:</p>
+<div class="arch">Browser
+   ↓
+AWS Security Group :80
+   ↓
+Nginx
+   ↓
+phish_project.sock
+   ↓
+Gunicorn
+   ↓
+Flask
+   ↓
+ML model
+   ↓
+Response</div>
+</div>
+
+<div class="card">
+<h2>21. Troubleshooting</h2>
+
+<h3>A. 502 Bad Gateway</h3>
+<p>First check:</p>
+<pre>sudo systemctl status phish_project --no-pager
+ls -l /home/ubuntu/phish_project/phish_project.sock
+sudo tail -50 /var/log/nginx/error.log</pre>
+<p>If Nginx says <code>Permission denied</code>:</p>
+<pre>sudo chmod 755 /home/ubuntu
+sudo chmod 755 /home/ubuntu/phish_project
+sudo systemctl restart nginx</pre>
+
+<h3>B. Gunicorn service failed</h3>
+<pre>sudo journalctl -u phish_project -n 50 --no-pager</pre>
+
+<h3>C. Nginx configuration error</h3>
+<pre>sudo nginx -t</pre>
+
+<h3>D. Check Nginx status</h3>
+<pre>sudo systemctl status nginx --no-pager</pre>
+
+<h3>E. Check application socket directly</h3>
+<pre>curl --unix-socket /home/ubuntu/phish_project/phish_project.sock http://localhost/</pre>
+
+<h3>F. Disk space</h3>
+<pre>df -h
+du -sh ~/phish_project</pre>
+
+<h3>G. Memory</h3>
+<pre>free -h
+top</pre>
+</div>
+
+<div class="card">
+<h2>22. Understanding the Components</h2>
+<table>
+<tr><th>Component</th><th>Role</th></tr>
+<tr><td>AWS EC2</td><td>The virtual Linux server where the application runs.</td></tr>
+<tr><td>Security Group</td><td>Virtual firewall controlling inbound/outbound network access.</td></tr>
+<tr><td>Elastic IP</td><td>Stable public IPv4 address.</td></tr>
+<tr><td>Python</td><td>Runtime for the Flask and ML code.</td></tr>
+<tr><td>venv</td><td>Isolated Python package environment.</td></tr>
+<tr><td>Flask</td><td>Your web application and routes.</td></tr>
+<tr><td>Gunicorn</td><td>Production WSGI application server that runs Flask.</td></tr>
+<tr><td>systemd</td><td>Manages Gunicorn as a long-running service.</td></tr>
+<tr><td>Unix socket</td><td>Local communication channel between Nginx and Gunicorn.</td></tr>
+<tr><td>Nginx</td><td>Public web server/reverse proxy.</td></tr>
+<tr><td>ML model</td><td>Trained model used by Flask for predictions.</td></tr>
+</table>
+</div>
+
+<div class="card">
+<h2>23. Why Not Expose Flask Directly?</h2>
+<p>During development:</p>
+<div class="arch">Browser → Flask development server :5000</div>
+<p>For a typical production deployment:</p>
+<div class="arch">Browser → Nginx :80/:443 → Gunicorn → Flask</div>
+<p>Flask's development server is convenient for development and testing. Gunicorn provides the production application-server layer, while Nginx handles the public HTTP layer.</p>
+</div>
+
+<div class="card">
+<h2>24. Why Nginx + Gunicorn + Flask?</h2>
+<ul>
+<li><b>Flask:</b> application logic, routes, forms and prediction code.</li>
+<li><b>Gunicorn:</b> runs the Flask application using worker processes.</li>
+<li><b>Nginx:</b> accepts public web traffic and reverse-proxies it to Gunicorn.</li>
+<li><b>systemd:</b> keeps Gunicorn managed and starts it after reboot.</li>
+</ul>
+<p>This separation makes the deployment easier to manage and troubleshoot.</p>
+</div>
+
+<div class="card">
+<h2>25. ML-Specific Considerations</h2>
+<p>If your Flask app loads a scikit-learn model such as an SVM from <code>.pkl</code>, each Gunicorn worker may load model state into its own process memory.</p>
+<p>Therefore:</p>
+<pre>--workers 2</pre>
+<p>is a reasonable starting point for a 2 GiB instance, but you should monitor RAM and application behavior.</p>
+<p>If scikit-learn reports an <code>InconsistentVersionWarning</code>, it means the model was persisted with a different scikit-learn version than the one currently loading it. The model may still load, but matching the training and serving versions is preferable for reliability.</p>
+</div>
+
+<div class="card">
+<h2>26. Complete Command Checklist</h2>
+<pre># Connect
+ssh -i "your-key.pem" ubuntu@YOUR_ELASTIC_IP
+
+# Update
+sudo apt update
+sudo apt upgrade -y
+
+# Check resources
+python3 --version
+df -h
+free -h
+
+# Install
+sudo apt install -y python3-pip python3-venv nginx
+
+# Project
+cd ~/phish_project
+
+# Virtual environment
+python3 -m venv venv
+source venv/bin/activate
+
+# Dependencies
+python -m pip install --upgrade pip
+pip install --no-cache-dir -r requirements.txt
+
+# Test Flask
+python app.py
+
+# Gunicorn
+pip install gunicorn
+gunicorn --bind 127.0.0.1:5000 app:app
+
+# Create systemd service
+sudo nano /etc/systemd/system/phish_project.service
+
+# Start service
+sudo systemctl daemon-reload
+sudo systemctl start phish_project
+sudo systemctl enable phish_project
+sudo systemctl status phish_project --no-pager
+
+# Socket test
+ls -l /home/ubuntu/phish_project/phish_project.sock
+curl --unix-socket /home/ubuntu/phish_project/phish_project.sock http://localhost/
+
+# Permissions
+sudo chmod 755 /home/ubuntu
+sudo chmod 755 /home/ubuntu/phish_project
+
+# Nginx
+sudo nano /etc/nginx/sites-available/phish_project
+sudo ln -s /etc/nginx/sites-available/phish_project /etc/nginx/sites-enabled/phish_project
+sudo rm -f /etc/nginx/sites-enabled/default
+
+# Validate and restart
+sudo nginx -t
+sudo systemctl restart nginx
+sudo systemctl enable nginx
+sudo systemctl status nginx --no-pager
+
+# Open
+http://YOUR_ELASTIC_IP</pre>
+</div>
+
+<div class="card success">
+<h2>27. Final Production Path</h2>
+<div class="arch">Domain
+  ↓
+Elastic IP
+  ↓
+AWS Security Group
+  ↓
+Nginx :80 / :443
+  ↓
+Gunicorn
+  ↓
+Flask
+  ↓
+ML model</div>
+<p>After the IP-based deployment works, the next production improvements are a domain name, HTTPS/SSL, secure environment variables, logging, backups and monitoring.</p>
+</div>
+
+</div>
+</body>
+</html>
